@@ -1,0 +1,25 @@
+{
+  "name": "n8n-clone-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch src/index.js",
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "express-rate-limit": "^8.6.1",
+    "form-data": "^4.0.6",
+    "google-auth-library": "^10.9.0",
+    "imap": "^0.8.19",
+    "jsonwebtoken": "^9.0.3",
+    "mailparser": "^3.9.11",
+    "nodemailer": "^9.0.3",
+    "pdf-parse": "^2.4.5",
+    "pg": "^8.12.0"
+  }
+}
