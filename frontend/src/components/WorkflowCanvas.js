@@ -14,48 +14,50 @@ import { nodeTypes, fetchNodeSchemas, getNodeSchema, getPaletteItems, createNode
 
 let nodeIdCounter = 0;
 function newNodeId() {
-  return `node_${++nodeIdCounter}_${Date.now()}`;
+  return `step_${++nodeIdCounter}_${Date.now().toString().slice(-4)}`;
 }
 
 function deepClone(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
 
-const NODE_CATEGORIES = {
-  trigger: "Triggers",
-  telegram_trigger: "Triggers",
-  slack_trigger: "Triggers",
-  email_trigger: "Triggers",
-  http: "Actions",
-  email: "Actions",
-  telegram: "Actions",
-  slack: "Actions",
-  vuln_scanner: "Integrations",
-  ai: "Integrations",
-  google_drive: "Integrations",
-  google_calendar: "Integrations",
-  google_sheets: "Integrations",
-  logger: "Utilities",
-};
-
 const NODE_DOTS = {
-  trigger:          "#7c3aed",
-  telegram_trigger: "#1a7abf",
-  slack_trigger:    "#4a154b",
-  email_trigger:    "#ea580c",
-  telegram:         "#229ed9",
-  http:             "#0891b2",
-  email:            "#ea580c",
-  slack:            "#4a154b",
-  logger:           "#374151",
-  vuln_scanner:     "#dc2626",
-  ai:               "#059669",
-  google_drive:     "#4285F4",
-  google_calendar:  "#34A853",
-  google_sheets:    "#0F9D58",
+  coc_trigger:              "#f59e0b",
+  coc_locate_collectors:    "#c026d3",
+  coc_check_collector_full: "#0284c7",
+  coc_harvest_elixir:       "#9333ea",
+  coc_delay:                "#d97706",
+  coc_repeat:               "#0891b2",
+  logger:                   "#64748b",
 };
 
-function Canvas({ workflow, onSave }) {
+const NOCODE_CATEGORIES = {
+  coc_trigger:              "1. Triggers",
+  coc_locate_collectors:    "2. Village Scanners",
+  coc_check_collector_full: "3. Smart Conditions",
+  coc_harvest_elixir:       "4. Village Actions",
+  coc_delay:                "5. Timers & Loops",
+  coc_repeat:               "5. Timers & Loops",
+};
+
+function cleanGraphForSave(workflowGraph, currentNodes, currentEdges) {
+  const cleanedNodes = currentNodes.map((n) => ({
+    id: n.id,
+    type: n.data?.nodeName || n.type,
+    position: n.position,
+    data: {
+      params: n.data?.params || {},
+      nodeName: n.data?.nodeName || n.type,
+      displayName: n.data?.displayName,
+      outputs: n.data?.outputs,
+      hasTarget: n.data?.hasTarget,
+      hasSource: n.data?.hasSource,
+    },
+  }));
+  return { ...(workflowGraph || {}), nodes: cleanedNodes, edges: currentEdges };
+}
+
+function Canvas({ workflow, nodeStatuses = {}, onSave, onGraphChange }) {
   const reactFlowWrapper = useRef(null);
   const [reactFlowInstance, setReactFlowInstance] = useState(null);
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
@@ -72,6 +74,7 @@ function Canvas({ workflow, onSave }) {
   nodesRef.current = nodes;
   const edgesRef = useRef(edges);
   edgesRef.current = edges;
+  const hydratingRef = useRef(false);
 
   const takeSnapshot = useCallback(() => {
     const past = historyRef.current.past;
@@ -113,17 +116,23 @@ function Canvas({ workflow, onSave }) {
         )
       );
     };
-  }, [takeSnapshot]);
+  }, [takeSnapshot, setNodes]);
 
-  const onNodesChangeWrapped = useCallback((changes) => {
-    if (changes.some((c) => c.type === "remove")) takeSnapshot();
-    onNodesChange(changes);
-  }, [onNodesChange, takeSnapshot]);
+  const onNodesChangeWrapped = useCallback(
+    (changes) => {
+      if (changes.some((c) => c.type === "remove")) takeSnapshot();
+      onNodesChange(changes);
+    },
+    [onNodesChange, takeSnapshot]
+  );
 
-  const onEdgesChangeWrapped = useCallback((changes) => {
-    if (changes.some((c) => c.type === "remove")) takeSnapshot();
-    onEdgesChange(changes);
-  }, [onEdgesChange, takeSnapshot]);
+  const onEdgesChangeWrapped = useCallback(
+    (changes) => {
+      if (changes.some((c) => c.type === "remove")) takeSnapshot();
+      onEdgesChange(changes);
+    },
+    [onEdgesChange, takeSnapshot]
+  );
 
   const onNodeDragStop = useCallback(() => {
     takeSnapshot();
@@ -157,7 +166,6 @@ function Canvas({ workflow, onSave }) {
       });
 
       takeSnapshot();
-
       const nodeId = newNodeId();
       const newNode = {
         id: nodeId,
@@ -165,41 +173,18 @@ function Canvas({ workflow, onSave }) {
         position,
         data: {
           ...createNodeData(schema),
-          onParamChange: (nId, nodeName, field, value) => {
-            takeSnapshot();
-            setNodes((nds) =>
-              nds.map((n) =>
-                n.id === nId
-                  ? { ...n, data: { ...n.data, params: { ...n.data.params, [field]: value } } }
-                  : n
-              )
-            );
-          },
+          onParamChange: makeParamChange(),
         },
       };
 
       setNodes((nds) => nds.concat(newNode));
     },
-    [reactFlowInstance, setNodes, takeSnapshot]
+    [reactFlowInstance, setNodes, takeSnapshot, makeParamChange]
   );
 
   const save = useCallback(() => {
-    if (reactFlowInstance) {
-      const graph = reactFlowInstance.toObject();
-      const cleanedNodes = graph.nodes.map((n) => ({
-        ...n,
-        type: n.data?.nodeName || n.type,
-        data: {
-          params: n.data.params,
-          nodeName: n.data.nodeName,
-          displayName: n.data.displayName,
-          hasTarget: n.data.hasTarget,
-          hasSource: n.data.hasSource,
-        },
-      }));
-      onSave({ nodes: cleanedNodes, edges: graph.edges });
-    }
-  }, [reactFlowInstance, onSave]);
+    onSave(cleanGraphForSave(workflow?.graph, nodesRef.current, edgesRef.current));
+  }, [onSave, workflow?.graph]);
 
   useEffect(() => {
     const handler = (e) => {
@@ -227,55 +212,97 @@ function Canvas({ workflow, onSave }) {
     });
   }, []);
 
+  // Load workflow graph into ReactFlow when workflow switches or resets
   useEffect(() => {
     if (schemasLoaded && workflow?.graph) {
+      hydratingRef.current = true;
       const graph = workflow.graph;
+      const availableSteps = (graph.nodes || []).map((n) => ({
+        id: n.id,
+        label: n.data?.displayName || n.type,
+      }));
       const loadedNodes = (graph.nodes || []).map((n) => {
-        if (n.type === "__integration" || !n.type) return n;
-        const schema = getNodeSchema(n.type);
-        if (schema) {
-          return {
-            ...n,
-            type: "__integration",
-            data: {
-              ...n.data,
-              nodeName: n.type,
-              displayName: schema.displayName,
-              actions: schema.actions,
-              credentials: schema.credentials,
-              hasTarget: schema.hasTarget,
-              hasSource: schema.hasSource,
-              onParamChange: makeParamChange(),
-            },
-          };
-        }
-        return n;
+        const typeKey = n.data?.nodeName || n.type;
+        const schema = getNodeSchema(typeKey);
+        return {
+          ...n,
+          type: "__integration",
+          data: {
+            ...(n.data || {}),
+            nodeName: typeKey,
+            displayName: n.data?.displayName || schema?.displayName || typeKey,
+            actions: schema?.actions || n.data?.actions || [],
+            credentials: schema?.credentials || [],
+            outputs: schema?.outputs || n.data?.outputs || ["out"],
+            hasTarget: schema ? schema.hasTarget : n.data?.hasTarget !== false,
+            hasSource: schema ? schema.hasSource : n.data?.hasSource !== false,
+            availableSteps,
+            onParamChange: makeParamChange(),
+          },
+        };
       });
       historyRef.current = { past: [], future: [] };
       setCanUndo(false);
       setCanRedo(false);
       setNodes(loadedNodes);
       setEdges(graph.edges || []);
+      setTimeout(() => {
+        hydratingRef.current = false;
+      }, 50);
     }
-  }, [schemasLoaded, workflow?.id]);
+  }, [schemasLoaded, workflow?.id, workflow?._reloadKey]);
 
-  // Group palette by category
-  const filteredPalette = palette.filter((item) =>
-    search === "" || item.label.toLowerCase().includes(search.toLowerCase())
+  // Keep parent WorkflowStudio graph in sync with canvas edits (add/remove/connect/params)
+  useEffect(() => {
+    if (!schemasLoaded || hydratingRef.current || !onGraphChange) return;
+    onGraphChange(cleanGraphForSave(workflow?.graph, nodes, edges));
+  }, [nodes, edges, schemasLoaded]);
+
+  // Apply live execution statuses + step list for dropdowns
+  useEffect(() => {
+    setNodes((nds) => {
+      const availableSteps = nds.map((item) => ({
+        id: item.id,
+        label: item.data?.displayName || item.data?.nodeName || item.id,
+      }));
+      return nds.map((n) => {
+        const st = nodeStatuses[n.id];
+        return {
+          ...n,
+          data: {
+            ...n.data,
+            availableSteps,
+            executionStatus: st?.status || null,
+            recovered: Boolean(st?.recovered),
+          },
+        };
+      });
+    });
+  }, [nodeStatuses, setNodes]);
+
+  // Show only No-Code Clash building blocks in palette
+  const clashPalette = palette.filter((item) => item.type.startsWith("coc_"));
+  const filteredPalette = clashPalette.filter(
+    (item) => search === "" || item.label.toLowerCase().includes(search.toLowerCase())
   );
   const grouped = filteredPalette.reduce((acc, item) => {
-    const cat = NODE_CATEGORIES[item.type] || "Other";
+    const cat = NOCODE_CATEGORIES[item.type] || "Other";
     if (!acc[cat]) acc[cat] = [];
     acc[cat].push(item);
     return acc;
   }, {});
-  const categoryOrder = ["Triggers", "Actions", "Integrations", "Utilities", "Other"];
+  const categoryOrder = [
+    "1. Triggers",
+    "2. Village Scanners",
+    "3. Smart Conditions",
+    "4. Village Actions",
+    "5. Timers & Loops",
+  ];
 
   return (
     <div style={{ width: "100%", height: "100%", position: "relative", display: "flex" }}>
-
-      {/* ── Node Palette ── */}
-      <div className="palette-bar">
+      {/* No-Code Block Palette */}
+      <div className="palette-bar clash-palette">
         <div
           className="palette-toggle"
           onClick={() => setIsPaletteOpen(!isPaletteOpen)}
@@ -284,97 +311,82 @@ function Canvas({ workflow, onSave }) {
             justifyContent: "space-between",
             alignItems: "center",
             cursor: "pointer",
-            fontWeight: 600,
-            fontSize: 12,
-            color: "var(--text-secondary)",
-            padding: "2px 4px",
-            userSelect: "none"
+            fontWeight: 800,
+            fontSize: 13,
+            fontFamily: "'Clash Headline', 'Clash Text', sans-serif",
+            color: "#8c4a1c",
+            padding: "4px 4px",
+            userSelect: "none",
           }}
-          title="Toggle Nodes Palette"
         >
-          {isPaletteOpen ? "▼ Nodes" : "▶ Nodes"}
+          {isPaletteOpen ? "▼ Drag Blocks to Canvas" : "▶ Blocks"}
         </div>
 
         {isPaletteOpen && (
           <>
             <input
               type="text"
-              placeholder="🔍 Search nodes..."
+              placeholder="🔍 Search blocks..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               style={{
                 width: "100%",
-                background: "var(--bg-base)",
-                border: "1px solid var(--border-default)",
-                borderRadius: "var(--radius-sm)",
-                color: "var(--text-primary)",
-                padding: "5px 8px",
+                background: "#fffdf8",
+                border: "1.5px solid #dec29f",
+                borderRadius: "8px",
+                color: "#3b2314",
+                padding: "6px 10px",
                 fontSize: 12,
-                fontFamily: "Inter, sans-serif",
-                marginBottom: 4,
-                marginTop: 8
+                marginBottom: 6,
+                marginTop: 8,
               }}
             />
 
             {categoryOrder.map((cat) => {
-          const items = grouped[cat];
-          if (!items?.length) return null;
-          return (
-            <React.Fragment key={cat}>
-              <div className="palette-label">{cat}</div>
-              {items.map((item) => (
-                <div
-                  key={item.type}
-                  className="palette-node"
-                  draggable
-                  onDragStart={(event) => {
-                    event.dataTransfer.setData("application/reactflow", item.type);
-                    event.dataTransfer.effectAllowed = "move";
-                  }}
-                >
-                  <div
-                    className="palette-node-dot"
-                    style={{ background: NODE_DOTS[item.type] || "#4b5563" }}
-                  />
-                  {item.label}
-                </div>
-              ))}
-            </React.Fragment>
-          );
-        })}
+              const items = grouped[cat];
+              if (!items?.length) return null;
+              return (
+                <React.Fragment key={cat}>
+                  <div className="palette-label">{cat}</div>
+                  {items.map((item) => (
+                    <div
+                      key={item.type}
+                      className="palette-node"
+                      draggable
+                      onDragStart={(event) => {
+                        event.dataTransfer.setData("application/reactflow", item.type);
+                        event.dataTransfer.effectAllowed = "move";
+                      }}
+                    >
+                      <div
+                        className="palette-node-dot"
+                        style={{ background: NODE_DOTS[item.type] || "#4b5563" }}
+                      />
+                      {item.label}
+                    </div>
+                  ))}
+                </React.Fragment>
+              );
+            })}
           </>
         )}
       </div>
 
-      {/* ── Floating Toolbar ── */}
+      {/* Floating Toolbar */}
       <div className="canvas-toolbar">
-        <button
-          className="btn btn-ghost"
-          onClick={undo}
-          disabled={!canUndo}
-          title="Undo (Ctrl+Z)"
-        >
+        <button className="btn btn-ghost" onClick={undo} disabled={!canUndo} title="Undo">
           ↩
         </button>
-        <button
-          className="btn btn-ghost"
-          onClick={redo}
-          disabled={!canRedo}
-          title="Redo (Ctrl+Shift+Z)"
-        >
+        <button className="btn btn-ghost" onClick={redo} disabled={!canRedo} title="Redo">
           ↪
         </button>
         <div className="canvas-toolbar-sep" />
-        <button
-          className="btn btn-success"
-          onClick={save}
-          title="Save Workspace (Ctrl+S)"
-        >
-          💾 Save
+        <button className="clash-btn clash-btn-gold" style={{ padding: "5px 12px", fontSize: 12 }} onClick={save}>
+          💾 Save Design
         </button>
       </div>
 
-      {/* ── Canvas ── */}
+      {/* ReactFlow Canvas */}
       <div style={{ flex: 1, height: "100%" }}>
         <ReactFlow
           ref={reactFlowWrapper}
@@ -393,14 +405,14 @@ function Canvas({ workflow, onSave }) {
           proOptions={{ hideAttribution: true }}
         >
           <Controls position="bottom-right" />
-          <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="rgba(255,255,255,0.05)" />
+          <Background variant={BackgroundVariant.Dots} gap={24} size={1.5} color="rgba(138, 88, 42, 0.18)" />
           <MiniMap
-            nodeColor={(n) => NODE_DOTS[n.data?.nodeName] || "#4b5563"}
-            maskColor="rgba(0,0,0,0.7)"
+            nodeColor={(n) => NODE_DOTS[n.data?.nodeName] || "#b08968"}
+            maskColor="rgba(244, 226, 200, 0.65)"
             style={{
-              background: "var(--bg-surface)",
-              border: "1px solid var(--border-default)",
-              borderRadius: "var(--radius-sm)",
+              background: "#fffaf2",
+              border: "1.5px solid #dcc09e",
+              borderRadius: "10px",
             }}
             position="bottom-left"
           />

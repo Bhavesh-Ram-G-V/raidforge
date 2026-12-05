@@ -1,48 +1,67 @@
-# IMMORTREX
+# Clash Automation Studio
 
-An n8n-style visual workflow engine for crash-proof Clash of Clans raid automation, featuring step-level state persistence, deterministic idempotency keys, and automatic recovery after network drops or restarts.
+A local-first, crash-proof visual workflow automation studio integrated directly with the **Clash of Clans** web game (`game-testbed/`).
 
-Built for **Clash of Commits** (`PS-WEB-02`: *Unbreakable Clash of Clans Visual Raid Automation Engine*).
-
----
-
-## Problem Statement
-
-Farming resources, running back-to-back raids, retraining armies, and keeping builders busy while offline is repetitive. Standard click-macros and linear scripts break the moment the game disconnects, displays a `"Connection Lost"` or `"Reload"` popup, encounters a low-loot base, or restarts mid-session—either failing silently or clicking blindly and wasting troops, trophies, and gems.
-
-Immortex replaces fragile scripts with a stateful, node-based workflow graph where players can design, lock in, and queue multi-raid routines and village chores that survive crashes and network drops unattended.
+Built on an upgraded durable execution engine (React 18 + ReactFlow v11, Node.js 24/22 + Express 4, independent PostgreSQL-backed durable Worker, and Phaser 4 `crown-and-clan` game testbed).
 
 ---
 
-## Core Capabilities
+## Architecture
 
-- **Visual Flow Builder:** Drag-and-drop node canvas to wire game triggers, conditional branches (loot thresholds, dead-base detection, trophy floors, army readiness, storage caps), multi-raid loops, delays, saved deployment patterns, and custom logic blocks.
-- **Crash-Proof State Recovery:** Checkpoints workflow state after every step transition. If Wi-Fi drops, an emulator freezes, or the host restarts mid-queue (e.g., halfway through Raid #4 of 10), Immortex reconciles persisted state with live screen context to resume from the exact step without re-running completed raids.
-- **Idempotency Keys & Guardrails:** Executes irreversible actions with deterministic idempotency keys paired with hard safety limits (max raid count, minimum trophy floor, zero-gem-spend lock) to prevent duplicate troop deployments or accidental gem spending on retry.
-- **Sandboxed Custom Logic:** Runs user-written loot-evaluation and targeting snippets inside an isolated sandbox so faulty scripts cannot crash the execution engine.
-- **Live Tracker & Replay Suite:** Real-time execution board highlighting active, paused, and retried nodes, alongside raid-by-raid loot/trophy logs, step-by-step screenshot replay debugging, reusable farming/wall-dump templates, and webhook/Discord alerts.
+- **Frontend (`frontend/`, port `3000`):**
+  - **`/` (Primary Village View):** Full Clash of Clans game (`game-testbed`) synchronized live with PostgreSQL (`player_state`) via SSE. Includes **Go Offline / Go Online** simulation (locks manual taps while background automation keeps harvesting), **Pro Commander** subscription gate, and **Chaos Demo** controls (`Cut Wi-Fi`, `Kill Worker`).
+  - **`/create-workflow` (Workflow Studio):** Game-themed ReactFlow canvas pre-loaded with the **Auto Elixir Collector Harvester** loop, live SSE node status highlighting, and a **Step & Recovery Timeline Drawer**.
+- **API Process (`backend/src/index.js`, `npm run start:api`, port `3001`):** Serves game state APIs, workflow CRUD/versioning, subscription gating, chaos endpoints, SSE event streams (`/api/runs/:runId/events`, `/api/game/events`), and the built `game-testbed` at `/game/`.
+- **Durable Worker Process (`backend/src/worker.js`, `npm run start:worker`):** Claims runs via `SELECT ... FOR UPDATE SKIP LOCKED` with lease + `lease_version` fencing, commits step checkpoints after every node, schedules non-blocking durable timers (`WAITING_TIMER`), reconciles unresolved `action_intents`, and resumes interrupted runs at `current_node_id` on restart without re-executing completed steps.
+- **PostgreSQL 16 (`postgres`):** Authoritative durable state (`player_state`, `workflow_versions`, `workflow_runs`, `node_executions`, `action_intents`, `run_events`, `worker_status`).
 
 ---
 
-## Example Multi-Raid Workflow
+## Quick Start (Docker Compose)
 
-```text
-1. Verify Army & Spells Ready
-           │
-           ▼
-2. Search for Match ◄──────────────────────┐
-           │                               │
-           ▼                               │ (No)
-3. Gold + Elixir > 800k & Dead Base? ──────┘
-           │ (Yes)
-           ▼
-4. Execute Saved Deployment Pattern
-           │
-           ▼
-5. Return Home & Retrain Army
-           │
-           ▼
-6. Dump Excess Loot into Walls
-           │
-           ▼
-7. Loop (10 Raids) ──► Resumes from last checkpoint on disconnect/restart
+```bash
+docker compose up --build
+```
+
+- **App / Village Home:** http://localhost:3000/
+- **Workflow Studio:** http://localhost:3000/create-workflow
+- **API Health:** http://localhost:3001/api/health
+
+---
+
+## Local Development (Without Docker for App Processes)
+
+1. Start PostgreSQL (e.g. `docker compose up -d postgres`).
+2. Build the Clash game testbed once:
+   ```bash
+   cd game-testbed
+   npm install
+   npm run build
+   ```
+3. Start the API and Worker in separate terminals:
+   ```bash
+   cd backend
+   npm install
+   npm run start:api
+   ```
+   ```bash
+   cd backend
+   npm run start:worker
+   ```
+4. Start the React frontend:
+   ```bash
+   cd frontend
+   npm install
+   npm start
+   ```
+
+---
+
+## Proving Mid-Step Crash Recovery
+
+1. Open `/` and click **Pro Commander** in the top navbar (or click **Run Workflow** to unlock via the paywall modal).
+2. Navigate to `/create-workflow` (pre-loaded with **Auto Elixir Collector Harvester**).
+3. Click **▶ Run Workflow** and toggle **🌙 Go Offline**.
+4. Once **Step 1 (`coc_locate_collectors`)** completes and saves miner coordinates in PostgreSQL, click **💥 Kill Worker** (or **📡 Cut Wi-Fi**) right before/during **Step 2 (`coc_check_collector_full`)**.
+5. Click **↻ Restart Worker** (or **📡 Restore Wi-Fi**).
+6. Observe in the **Timeline & Recovery Drawer** that `run.recovery_started` increments `lease_version`, leaves Step 1 marked **Persisted in PostgreSQL (not re-executed)**, and resumes **directly at Step 2 (`coc_check_collector_full`)** to harvest Elixir into storage!

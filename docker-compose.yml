@@ -14,18 +14,16 @@ services:
       test: ["CMD-SHELL", "pg_isready -U app -d n8n_clone"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
   api:
     build: ./backend
-    command: node src/index.js
+    command: npm run start:api
     ports:
       - "3001:3001"
     env_file: ./backend/.env.local
-    dns:
-      - 8.8.8.8
-      - 1.1.1.1
     environment:
+      PORT: 3001
       DATABASE_URL: postgresql://app:changeme@postgres:5432/n8n_clone
       BACKEND_URL: http://localhost:3001
       FRONTEND_URL: http://localhost:3000
@@ -36,13 +34,39 @@ services:
     volumes:
       - ./backend:/app
       - /app/node_modules
+      - ./game-testbed/dist:/game-testbed/dist:ro
+    restart: unless-stopped
+
+  worker:
+    build: ./backend
+    command: npm run start:worker
+    env_file: ./backend/.env.local
+    environment:
+      DATABASE_URL: postgresql://app:changeme@postgres:5432/n8n_clone
+      RUN_LEASE_SECONDS: 10
+      STEP_DELAY_MS: 1100
+      MAX_RUN_ITERATIONS: 50
+      NODE_OPTIONS: --dns-result-order=ipv4first
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
+      - /app/node_modules
+    restart: unless-stopped
 
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        REACT_APP_BACKEND_URL: http://localhost:3001
+        REACT_APP_API_URL: http://localhost:3001/api
+        REACT_APP_GAME_URL: http://localhost:3001/game/
     ports:
       - "3000:3000"
     depends_on:
       - api
+    restart: unless-stopped
 
 volumes:
   pgdata:

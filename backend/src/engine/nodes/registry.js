@@ -3,7 +3,6 @@ import path from "path";
 import { fileURLToPath } from "url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
 const registry = new Map();
 
 export async function loadRegistry() {
@@ -12,7 +11,9 @@ export async function loadRegistry() {
     if (entry.isFile() && entry.name.endsWith(".js") && entry.name !== "registry.js") {
       const mod = await import(`./${entry.name}`);
       const node = mod.default || mod;
-      registry.set(node.name, node);
+      if (node?.name) {
+        registry.set(node.name, node);
+      }
     }
   }
   return registry;
@@ -33,8 +34,11 @@ export function getNodeSchema(name) {
     name: node.name,
     displayName: node.displayName,
     description: node.description,
+    category: node.category || "Integrations",
+    sideEffectClass: node.sideEffectClass || "READ_ONLY",
     hasTarget: node.hasTarget !== false,
     hasSource: node.hasSource !== false,
+    outputs: node.outputs || (node.hasSource === false ? [] : ["out"]),
     credentials: (node.credentials || []).map((c) => ({
       name: c.name,
       type: c.type,

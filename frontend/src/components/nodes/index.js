@@ -35,6 +35,7 @@ export function getPaletteItems() {
   return Object.values(cachedSchemas).map((s) => ({
     type: s.name,
     label: s.displayName,
+    category: s.category || "Other",
   }));
 }
 
@@ -48,6 +49,9 @@ export function createNodeData(schema) {
   return {
     nodeName: schema.name,
     displayName: schema.displayName,
+    category: schema.category || "Integrations",
+    sideEffectClass: schema.sideEffectClass || "READ_ONLY",
+    outputs: schema.outputs || (schema.hasSource === false ? [] : ["out"]),
     type: "__integration",
     hasTarget: schema.hasTarget,
     hasSource: schema.hasSource,

@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { getAllNodes, getNodeSchema, loadRegistry } from "../engine/nodes/registry.js";
+import { getAllNodes, getNodeSchema } from "../engine/nodes/registry.js";
 
 const router = Router();
 
@@ -8,6 +8,9 @@ router.get("/", async (req, res) => {
     name: n.name,
     displayName: n.displayName,
     description: n.description,
+    category: n.category || "Integrations",
+    sideEffectClass: n.sideEffectClass || "READ_ONLY",
+    outputs: n.outputs || (n.hasSource === false ? [] : ["out"]),
     credentials: (n.credentials || []).map((c) => c.name),
   }));
   res.json(nodes);
