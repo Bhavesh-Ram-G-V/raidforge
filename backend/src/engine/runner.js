@@ -1,7 +1,7 @@
 import { getNode } from "./nodes/registry.js";
 import { getCredentialsForNode } from "./credentials.js";
 import { query, withTransaction } from "../db/index.js";
-import { appendRunEvent } from "./eventBus.js";
+import { appendRunEvent, notifyGameStateChanged } from "./eventBus.js";
 import { extendLease } from "./recovery.js";
 
 const LEASE_SECONDS = parseInt(process.env.RUN_LEASE_SECONDS || "10", 10);
@@ -327,6 +327,7 @@ export async function executeRunDurably(runId, workerId, leaseVersion, opts = {}
         },
         client
       );
+      await notifyGameStateChanged(null, "step_started", client);
       return step;
     });
 
@@ -586,6 +587,7 @@ export async function executeRunDurably(runId, workerId, leaseVersion, opts = {}
       { iterationIndex, summary: context.outputs },
       client
     );
+    await notifyGameStateChanged(null, "run_completed", client);
   });
 
   return { status: "SUCCEEDED", outputs: context.outputs };

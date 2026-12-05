@@ -191,6 +191,14 @@ async function createDurableRun(req, res) {
         Math.max(1, Number(graphToRun?.settings?.maxIterations || 10))
       );
 
+      // If coc_trigger is set to 'interval', arm durable interval auto-execution
+      const triggerNode = nodes.find((n) => (n.data?.nodeName || n.type) === "coc_trigger");
+      const isInterval = triggerNode?.data?.params?.mode === "interval";
+      await client.query(
+        "UPDATE workflows SET interval_armed = $1, last_auto_run_at = now() WHERE id = $2",
+        [isInterval, wf.id]
+      );
+
       const ins = await client.query(
         `INSERT INTO workflow_runs (workflow_id, workflow_version_id, status, current_node_id, max_iterations, context_json)
          VALUES ($1, $2, 'QUEUED', $3, $4, $5::jsonb)
@@ -224,6 +232,21 @@ async function createDurableRun(req, res) {
 
 router.post("/:id/runs", createDurableRun);
 router.post("/:id/execute", createDurableRun);
+
+router.post("/:id/interval", async (req, res) => {
+  try {
+    const armed = Boolean(req.body?.armed);
+    const r = await query(
+      "UPDATE workflows SET interval_armed = $1, updated_at = now() WHERE id = $2 RETURNING id, interval_armed",
+      [armed, req.params.id]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: "Workflow not found" });
+    await notifyGameStateChanged(null, armed ? "interval_armed" : "interval_disarmed");
+    res.json({ workflow: r.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 router.get("/:id/runs", async (req, res) => {
   const result = await query(

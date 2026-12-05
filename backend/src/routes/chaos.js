@@ -73,6 +73,13 @@ router.post("/wifi", async (req, res) => {
 router.post("/kill-worker", async (req, res) => {
   try {
     const result = await withTransaction(async (client) => {
+      // Prevent supervisor from auto-restarting until user explicitly clicks Restart Worker
+      await client.query(
+        `INSERT INTO worker_control (id, desired_state, updated_at)
+         VALUES ('default', 'killed', now())
+         ON CONFLICT (id) DO UPDATE SET desired_state = 'killed', updated_at = now()`
+      );
+
       // Signal all alive workers to crash immediately on next heartbeat
       const killed = await client.query(
         "UPDATE worker_status SET status = 'kill_requested' WHERE status = 'alive' RETURNING worker_id, pid"
@@ -111,27 +118,44 @@ router.post("/kill-worker", async (req, res) => {
   }
 });
 
-// Restart Worker (helpful in local non-Docker dev when user wants 1-click respawn after Kill Worker)
+// Restart Worker (sets desired_state = 'running' so supervisor respawns worker cleanly)
 router.post("/restart-worker", async (req, res) => {
   try {
+    await query(
+      `INSERT INTO worker_control (id, desired_state, updated_at)
+       VALUES ('default', 'running', now())
+       ON CONFLICT (id) DO UPDATE SET desired_state = 'running', updated_at = now()`
+    );
+
     const alive = await query(
       `SELECT worker_id, pid FROM worker_status
-       WHERE status = 'alive' AND last_heartbeat_at > now() - interval '4 seconds'`
+       WHERE status = 'alive' AND last_heartbeat_at > now() - interval '3 seconds'`
     );
     if (alive.rows.length) {
       return res.json({ alreadyRunning: true, worker: alive.rows[0] });
     }
 
-    const workerScript = path.resolve(__dirname, "../worker.js");
-    const child = spawn(process.execPath, [workerScript], {
-      cwd: path.resolve(__dirname, "../.."),
-      detached: true,
-      stdio: "ignore",
-      env: process.env,
-    });
-    child.unref();
+    // If running outside Docker supervisor (e.g. local bare-metal), spawn if still not alive after 1s
+    setTimeout(async () => {
+      try {
+        const recheck = await query(
+          `SELECT 1 FROM worker_status WHERE status = 'alive' AND last_heartbeat_at > now() - interval '2 seconds'`
+        );
+        if (!recheck.rows.length) {
+          const workerScript = path.resolve(__dirname, "../worker.js");
+          const child = spawn(process.execPath, [workerScript], {
+            cwd: path.resolve(__dirname, "../.."),
+            detached: true,
+            stdio: "ignore",
+            env: process.env,
+          });
+          child.unref();
+        }
+      } catch {}
+    }, 1000);
 
-    res.json({ restarted: true, pid: child.pid });
+    await notifyGameStateChanged(null, "worker_restart_requested");
+    res.json({ restarted: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

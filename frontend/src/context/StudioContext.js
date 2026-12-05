@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from "react";
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from "react";
 import { toast } from "../components/ToastNotification";
 
 const StudioContext = createContext(null);
@@ -8,24 +8,75 @@ export function StudioProvider({ children }) {
   const [player, setPlayer] = useState(null);
   const [worker, setWorker] = useState({ alive: false, activeWorker: null, recentWorkers: [] });
   const [latestRun, setLatestRun] = useState(null);
+  const [autoMonitor, setAutoMonitor] = useState({ armed: false });
   const [loading, setLoading] = useState(true);
   const [paywallOpen, setPaywallOpen] = useState(false);
+  const [browserOffline, setBrowserOffline] = useState(
+    typeof navigator !== "undefined" ? !navigator.onLine : false
+  );
+  const [changeAlert, setChangeAlert] = useState(null);
+
+  const prevPlayerRef = useRef(null);
+  const alertTimerRef = useRef(null);
+
+  const applyPlayerAndTrackDelta = useCallback((nextPlayer, reason = "update") => {
+    if (!nextPlayer) return;
+    const prev = prevPlayerRef.current;
+
+    if (prev) {
+      const elixirDelta = Number(nextPlayer.elixir || 0) - Number(prev.elixir || 0);
+      const goldDelta = Number(nextPlayer.gold || 0) - Number(prev.gold || 0);
+      const gemsDelta = Number(nextPlayer.gems || 0) - Number(prev.gems || 0);
+
+      const prevCols = Array.isArray(prev.collectors) ? prev.collectors : [];
+      const nextCols = Array.isArray(nextPlayer.collectors) ? nextPlayer.collectors : [];
+      const collectorDeltas = {};
+      let anyCollectorChanged = false;
+      nextCols.forEach((nc) => {
+        const pc = prevCols.find((p) => p.id === nc.id);
+        if (pc) {
+          const d = Number(nc.current_elixir || 0) - Number(pc.current_elixir || 0);
+          if (Math.abs(d) >= 1) {
+            collectorDeltas[nc.id] = d;
+            anyCollectorChanged = true;
+          }
+        }
+      });
+
+      if (elixirDelta !== 0 || goldDelta !== 0 || gemsDelta !== 0 || anyCollectorChanged || reason === "elixir_harvested") {
+        setChangeAlert({
+          elixirDelta,
+          goldDelta,
+          gemsDelta,
+          collectorDeltas,
+          reason,
+          at: Date.now(),
+        });
+        if (alertTimerRef.current) clearTimeout(alertTimerRef.current);
+        alertTimerRef.current = setTimeout(() => setChangeAlert(null), 9000);
+      }
+    }
+
+    prevPlayerRef.current = nextPlayer;
+    setPlayer(nextPlayer);
+  }, []);
 
   const fetchGameState = useCallback(async () => {
     try {
       const res = await fetch(`${API}/game/state`);
       if (res.ok) {
         const data = await res.json();
-        if (data.player) setPlayer(data.player);
+        if (data.player) applyPlayerAndTrackDelta(data.player, "fetch");
         if (data.worker) setWorker(data.worker);
         setLatestRun(data.latestRun || null);
+        if (data.autoMonitor) setAutoMonitor(data.autoMonitor);
       }
     } catch {
       // ignore transient network error
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [applyPlayerAndTrackDelta]);
 
   useEffect(() => {
     fetchGameState();
@@ -37,9 +88,10 @@ export function StudioProvider({ children }) {
       es.addEventListener("game_state", (ev) => {
         try {
           const data = JSON.parse(ev.data);
-          if (data.player) setPlayer(data.player);
+          if (data.player) applyPlayerAndTrackDelta(data.player, data.reason || "sse");
           if (data.worker) setWorker(data.worker);
           if (data.latestRun !== undefined) setLatestRun(data.latestRun);
+          if (data.autoMonitor) setAutoMonitor(data.autoMonitor);
         } catch {
           // ignore
         }
@@ -54,14 +106,29 @@ export function StudioProvider({ children }) {
     const onVisibility = () => {
       if (!document.hidden) fetchGameState();
     };
+    const onBrowserOffline = () => {
+      setBrowserOffline(true);
+      toast("warning", "Device / Browser Wi-Fi Disconnected", "Server worker continues safely — reconnecting...");
+    };
+    const onBrowserOnline = () => {
+      setBrowserOffline(false);
+      toast("success", "Connection Restored!", "Syncing latest village & automation progress...");
+      fetchGameState();
+    };
+
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("offline", onBrowserOffline);
+    window.addEventListener("online", onBrowserOnline);
 
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("offline", onBrowserOffline);
+      window.removeEventListener("online", onBrowserOnline);
       es?.close();
       if (retryTimer) clearTimeout(retryTimer);
+      if (alertTimerRef.current) clearTimeout(alertTimerRef.current);
     };
-  }, [fetchGameState]);
+  }, [fetchGameState, applyPlayerAndTrackDelta]);
 
   const toggleOffline = useCallback(async () => {
     try {
@@ -72,7 +139,7 @@ export function StudioProvider({ children }) {
       });
       const data = await res.json();
       if (data.player) {
-        setPlayer(data.player);
+        applyPlayerAndTrackDelta(data.player, "offline_toggle");
         toast(
           data.player.is_offline ? "info" : "success",
           data.player.is_offline ? "Offline Mode Active" : "Back Online",
@@ -84,34 +151,44 @@ export function StudioProvider({ children }) {
     } catch (err) {
       toast("error", "Failed to toggle offline mode", err.message);
     }
-  }, [player?.is_offline]);
+  }, [player?.is_offline, applyPlayerAndTrackDelta]);
 
-  const toggleSubscription = useCallback(async (forcePro = null) => {
-    try {
-      const nextTier = forcePro === true ? "pro" : forcePro === false ? "free" : player?.subscription_tier === "pro" ? "free" : "pro";
-      const res = await fetch(`${API}/player/subscription`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tier: nextTier }),
-      });
-      const data = await res.json();
-      if (data.player) {
-        setPlayer(data.player);
-        setPaywallOpen(false);
-        toast(
-          data.player.subscription_tier === "pro" ? "success" : "info",
-          data.player.subscription_tier === "pro"
-            ? "Pro Commander Unlocked!"
-            : "Switched to Free Plan",
-          data.player.subscription_tier === "pro"
-            ? "Background workflows & crash auto-resume enabled."
-            : "Background automation is gated behind Pro."
-        );
+  const toggleSubscription = useCallback(
+    async (forcePro = null) => {
+      try {
+        const nextTier =
+          forcePro === true
+            ? "pro"
+            : forcePro === false
+            ? "free"
+            : player?.subscription_tier === "pro"
+            ? "free"
+            : "pro";
+        const res = await fetch(`${API}/player/subscription`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tier: nextTier }),
+        });
+        const data = await res.json();
+        if (data.player) {
+          applyPlayerAndTrackDelta(data.player, "subscription");
+          setPaywallOpen(false);
+          toast(
+            data.player.subscription_tier === "pro" ? "success" : "info",
+            data.player.subscription_tier === "pro"
+              ? "Pro Commander Unlocked!"
+              : "Switched to Free Plan",
+            data.player.subscription_tier === "pro"
+              ? "Background workflows & crash auto-resume enabled."
+              : "Background automation is gated behind Pro."
+          );
+        }
+      } catch (err) {
+        toast("error", "Subscription update failed", err.message);
       }
-    } catch (err) {
-      toast("error", "Subscription update failed", err.message);
-    }
-  }, [player?.subscription_tier]);
+    },
+    [player?.subscription_tier, applyPlayerAndTrackDelta]
+  );
 
   const toggleWifi = useCallback(async () => {
     try {
@@ -123,7 +200,7 @@ export function StudioProvider({ children }) {
       });
       const data = await res.json();
       if (data.player) {
-        setPlayer(data.player);
+        applyPlayerAndTrackDelta(data.player, "wifi_toggle");
         toast(
           nextDisconnected ? "warning" : "success",
           nextDisconnected ? "📡 Wi-Fi Disconnected!" : "📡 Wi-Fi Restored!",
@@ -135,7 +212,7 @@ export function StudioProvider({ children }) {
     } catch (err) {
       toast("error", "Wi-Fi toggle failed", err.message);
     }
-  }, [player?.wifi_disconnected]);
+  }, [player?.wifi_disconnected, applyPlayerAndTrackDelta]);
 
   const killWorker = useCallback(async () => {
     try {
@@ -161,7 +238,7 @@ export function StudioProvider({ children }) {
       if (data.alreadyRunning) {
         toast("info", "Worker already running", data.worker?.worker_id || "");
       } else {
-        toast("success", "🔄 Worker Restarted!", `PID ${data.pid} recovering interrupted runs...`);
+        toast("success", "🔄 Worker Restarted!", "Recovering interrupted runs from saved checkpoint...");
       }
       setTimeout(fetchGameState, 800);
     } catch (err) {
@@ -169,39 +246,60 @@ export function StudioProvider({ children }) {
     }
   }, [fetchGameState]);
 
-  const collectElixir = useCallback(async (collectorId = null) => {
-    try {
-      const res = await fetch(`${API}/game/collect`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ collectorId }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        toast("warning", "Action Blocked", data.error || "Cannot collect right now");
-        return;
+  const collectElixir = useCallback(
+    async (collectorId = null) => {
+      try {
+        const res = await fetch(`${API}/game/collect`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ collectorId }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          toast("warning", "Action Blocked", data.error || "Cannot collect right now");
+          return;
+        }
+        if (data.player) applyPlayerAndTrackDelta(data.player, "manual_collect");
+        toast("success", `Collected +${data.harvested || 0} Elixir`, "Transferred to Elixir Storage");
+      } catch (err) {
+        toast("error", "Collection failed", err.message);
       }
-      if (data.player) setPlayer(data.player);
-      toast("success", `Collected +${data.harvested || 0} Elixir`, "Transferred to Elixir Storage");
-    } catch (err) {
-      toast("error", "Collection failed", err.message);
-    }
-  }, []);
+    },
+    [applyPlayerAndTrackDelta]
+  );
 
-  const setCollectorPreset = useCallback(async (preset) => {
+  const setCollectorPreset = useCallback(
+    async (preset) => {
+      try {
+        const res = await fetch(`${API}/game/collectors/preset`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ preset }),
+        });
+        const data = await res.json();
+        if (data.player) {
+          applyPlayerAndTrackDelta(data.player, `preset_${preset}`);
+          toast("info", `Village Updated`, "PostgreSQL & Phaser Village synced");
+        }
+      } catch (err) {
+        toast("error", "Preset update failed", err.message);
+      }
+    },
+    [applyPlayerAndTrackDelta]
+  );
+
+  const stopAutoMonitor = useCallback(async (workflowId) => {
+    if (!workflowId) return;
     try {
-      const res = await fetch(`${API}/game/collectors/preset`, {
+      await fetch(`${API}/workflows/${workflowId}/interval`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ preset }),
+        body: JSON.stringify({ armed: false }),
       });
-      const data = await res.json();
-      if (data.player) {
-        setPlayer(data.player);
-        toast("info", `Collectors set to ${preset.toUpperCase()}`, "Village state updated in PostgreSQL");
-      }
+      setAutoMonitor({ armed: false });
+      toast("info", "Auto-Monitor Stopped", "Background interval harvesting paused.");
     } catch (err) {
-      toast("error", "Preset update failed", err.message);
+      toast("error", "Failed to stop auto-monitor", err.message);
     }
   }, []);
 
@@ -211,7 +309,10 @@ export function StudioProvider({ children }) {
         player,
         worker,
         latestRun,
+        autoMonitor,
         loading,
+        browserOffline,
+        changeAlert,
         paywallOpen,
         setPaywallOpen,
         fetchGameState,
@@ -222,6 +323,7 @@ export function StudioProvider({ children }) {
         restartWorker,
         collectElixir,
         setCollectorPreset,
+        stopAutoMonitor,
       }}
     >
       {children}

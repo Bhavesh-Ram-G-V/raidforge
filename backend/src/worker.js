@@ -1,16 +1,16 @@
 import "dotenv/config";
 import crypto from "crypto";
-import { query } from "./db/index.js";
+import { query, withTransaction } from "./db/index.js";
 import { runMigrations } from "./db/migrate.js";
 import { loadRegistry } from "./engine/nodes/registry.js";
 import { seedDefaultWorkflow } from "./engine/defaultWorkflow.js";
 import { recoverInterruptedRuns, claimNextRun } from "./engine/recovery.js";
 import { executeRunDurably } from "./engine/runner.js";
-import { notifyGameStateChanged } from "./engine/eventBus.js";
+import { appendRunEvent, notifyGameStateChanged } from "./engine/eventBus.js";
 
 const WORKER_ID = `worker-${process.pid}-${crypto.randomBytes(2).toString("hex")}`;
 const POLL_INTERVAL_MS = parseInt(process.env.WORKER_POLL_MS || "600", 10);
-const HEARTBEAT_INTERVAL_MS = parseInt(process.env.WORKER_HEARTBEAT_MS || "1500", 10);
+const HEARTBEAT_INTERVAL_MS = parseInt(process.env.WORKER_HEARTBEAT_MS || "600", 10);
 const PRODUCTION_TICK_MS = parseInt(process.env.PRODUCTION_TICK_MS || "2000", 10);
 
 let shuttingDown = false;
@@ -73,6 +73,81 @@ async function tickCollectorProduction() {
     }
   } catch (err) {
     // Ignore transient tick errors
+  }
+}
+
+async function checkArmedIntervalWorkflows() {
+  try {
+    const pRes = await query(
+      "SELECT subscription_tier, subscription_active, wifi_disconnected, elixir, elixir_storage_cap FROM player_state WHERE id = 'default_player'"
+    );
+    const player = pRes.rows[0];
+    if (
+      !player ||
+      player.subscription_tier !== "pro" ||
+      !player.subscription_active ||
+      player.wifi_disconnected
+    ) {
+      return;
+    }
+
+    // Do not spam new interval runs if storage is completely full
+    if (Number(player.elixir) >= Number(player.elixir_storage_cap)) {
+      return;
+    }
+
+    const armedRes = await query(
+      `SELECT w.id, w.active_version_id, w.graph, w.last_auto_run_at,
+              (SELECT MAX(finished_at) FROM workflow_runs wr WHERE wr.workflow_id = w.id) AS last_finished_at,
+              EXISTS(
+                SELECT 1 FROM workflow_runs wr
+                WHERE wr.workflow_id = w.id
+                  AND wr.status IN ('CREATED','QUEUED','RUNNING','WAITING_TIMER','WAITING_AGENT','RECOVERY_REQUIRED','RECONCILING','PAUSED')
+              ) AS has_active_run
+       FROM workflows w
+       WHERE w.interval_armed = true AND w.active_version_id IS NOT NULL`
+    );
+
+    for (const wf of armedRes.rows) {
+      if (wf.has_active_run) continue;
+
+      const nodes = wf.graph?.nodes || [];
+      const edges = wf.graph?.edges || [];
+      const triggerNode = nodes.find((n) => (n.data?.nodeName || n.type) === "coc_trigger");
+      if (!triggerNode || triggerNode.data?.params?.mode !== "interval") {
+        await query("UPDATE workflows SET interval_armed = false WHERE id = $1", [wf.id]);
+        continue;
+      }
+
+      const intervalSec = Math.min(3600, Math.max(3, Number(triggerNode.data?.params?.intervalSeconds || 5)));
+      const lastTs = Math.max(
+        wf.last_auto_run_at ? new Date(wf.last_auto_run_at).getTime() : 0,
+        wf.last_finished_at ? new Date(wf.last_finished_at).getTime() : 0
+      );
+      if (Date.now() - lastTs < intervalSec * 1000) continue;
+
+      const targets = new Set(edges.map((e) => e.target));
+      const entryNode = nodes.find((n) => !targets.has(n.id)) || nodes[0];
+
+      await withTransaction(async (client) => {
+        const ins = await client.query(
+          `INSERT INTO workflow_runs (workflow_id, workflow_version_id, status, current_node_id, max_iterations, context_json)
+           VALUES ($1, $2, 'QUEUED', $3, 10, '{"payload":{},"outputs":{}}'::jsonb)
+           RETURNING *`,
+          [wf.id, wf.active_version_id, entryNode?.id || null]
+        );
+        await client.query("UPDATE workflows SET last_auto_run_at = now() WHERE id = $1", [wf.id]);
+        await appendRunEvent(
+          ins.rows[0].id,
+          "run.created",
+          { workflowId: wf.id, autoInterval: true, intervalSeconds: intervalSec },
+          client
+        );
+        await notifyGameStateChanged(null, "interval_run_queued", client);
+      });
+    }
+  } catch (err) {
+    console.error(`[Worker ${WORKER_ID}] Interval scheduler error:`, err.message);
   }
 }
 
@@ -149,7 +224,10 @@ async function startWorker() {
         }
       }
 
-      // 2. Claim next QUEUED or due WAITING_TIMER run
+      // 2. Enqueue due Automatic Interval workflows
+      await checkArmedIntervalWorkflows();
+
+      // 3. Claim next QUEUED or due WAITING_TIMER run
       if (activeRuns < 5) {
         const claimed = await claimNextRun(WORKER_ID);
         if (claimed) {

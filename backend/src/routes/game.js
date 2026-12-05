@@ -20,6 +20,49 @@ async function getFullGameSnapshot() {
      LIMIT 1`
   );
 
+  let latestRun = activeRunRes.rows[0] || null;
+  if (latestRun) {
+    const stepRes = await query(
+      `SELECT node_id, node_type, status, output_json, started_at, finished_at
+       FROM node_executions
+       WHERE run_id = $1
+       ORDER BY started_at DESC
+       LIMIT 1`,
+      [latestRun.id]
+    );
+    const harvestRes = await query(
+      `SELECT output_json
+       FROM node_executions
+       WHERE run_id = $1 AND node_type = 'coc_harvest_elixir' AND status = 'SUCCEEDED'
+       ORDER BY finished_at DESC
+       LIMIT 1`,
+      [latestRun.id]
+    );
+    latestRun = {
+      ...latestRun,
+      currentStep: stepRes.rows[0] || null,
+      lastHarvest: harvestRes.rows[0]?.output_json || null,
+    };
+  }
+
+  const armedRes = await query(
+    `SELECT id, name, graph, interval_armed
+     FROM workflows
+     WHERE interval_armed = true
+     ORDER BY updated_at DESC
+     LIMIT 1`
+  );
+  const armedWf = armedRes.rows[0] || null;
+  const triggerNode = armedWf?.graph?.nodes?.find((n) => (n.data?.nodeName || n.type) === "coc_trigger");
+  const autoMonitor = armedWf
+    ? {
+        armed: true,
+        workflowId: armedWf.id,
+        workflowName: armedWf.name,
+        intervalSeconds: Number(triggerNode?.data?.params?.intervalSeconds || 5),
+      }
+    : { armed: false };
+
   const workers = workerRes.rows;
   const aliveWorker = workers.find((w) => w.is_alive) || null;
 
@@ -30,7 +73,8 @@ async function getFullGameSnapshot() {
       activeWorker: aliveWorker,
       recentWorkers: workers,
     },
-    latestRun: activeRunRes.rows[0] || null,
+    latestRun,
+    autoMonitor,
   };
 }
 

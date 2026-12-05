@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import WorkflowCanvas from "../components/WorkflowCanvas";
+import ClashAnimatedBackdrop from "../components/ClashAnimatedBackdrop";
 import { toast } from "../components/ToastNotification";
 import { API, useStudio } from "../context/StudioContext";
 
@@ -107,7 +108,7 @@ function formatEventDescription(ev) {
 }
 
 export default function WorkflowStudio() {
-  const { player, worker, setPaywallOpen, restartWorker, fetchGameState } = useStudio();
+  const { player, worker, latestRun, autoMonitor, setPaywallOpen, restartWorker, fetchGameState, stopAutoMonitor } = useStudio();
   const [workflow, setWorkflow] = useState(null);
   const [workflows, setWorkflows] = useState([]);
   const [activeRun, setActiveRun] = useState(null);
@@ -267,6 +268,19 @@ export default function WorkflowStudio() {
   useEffect(() => {
     loadWorkflows();
   }, [loadWorkflows]);
+
+  // Automatically follow new runs spawned by the Automatic Interval scheduler
+  useEffect(() => {
+    if (
+      latestRun?.id &&
+      workflow?.id &&
+      latestRun.workflow_id === workflow.id &&
+      latestRun.id !== activeRun?.id
+    ) {
+      lastSeqRef.current = 0;
+      loadRunSnapshot(latestRun.id);
+    }
+  }, [latestRun?.id, latestRun?.workflow_id, workflow?.id, activeRun?.id, loadRunSnapshot]);
 
   const handleSave = useCallback(
     async (graph) => {
@@ -457,6 +471,16 @@ export default function WorkflowStudio() {
             {starting ? "⏳ Starting..." : "▶ Run Workflow"}
           </button>
 
+          {autoMonitor?.armed && autoMonitor.workflowId === workflow?.id && (
+            <button
+              className="clash-btn clash-btn-crimson"
+              onClick={() => stopAutoMonitor(workflow.id)}
+              title="Stop automatic interval runs"
+            >
+              ■ Stop Auto ({autoMonitor.intervalSeconds}s)
+            </button>
+          )}
+
           {isRunningActive && (
             <>
               {activeRun.status === "PAUSED" ? (
@@ -498,6 +522,7 @@ export default function WorkflowStudio() {
       {/* Main Canvas + No-Code Activity Drawer */}
       <div className="studio-workspace">
         <div className="studio-canvas-wrap">
+          <ClashAnimatedBackdrop />
           {workflow ? (
             <WorkflowCanvas
               key={`${workflow.id}-${workflow._reloadKey || ""}`}

@@ -152,6 +152,9 @@ router.post("/:runId/stop", async (req, res) => {
         [req.params.runId]
       );
       if (r.rows[0]) {
+        await client.query("UPDATE workflows SET interval_armed = false WHERE id = $1", [
+          r.rows[0].workflow_id,
+        ]);
         await appendRunEvent(req.params.runId, "run.stopped", {}, client);
       }
       return r.rows[0];
